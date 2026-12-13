@@ -93,6 +93,9 @@ export function dialogClear(doc: Document, bgLayer: ArtLayer, overLayer: ArtLaye
                             tolerance: number, contract: UnitValue,
                             shouldAbort?: () => boolean): boolean
 {
+    // 魔棒/填充/图层操作都依赖当前活动文档；显式切到传入文档，避免前台停留在其它文档时作用错对象
+    app.activeDocument = doc;
+
     let width = doc.width.as("px");
     let height = doc.height.as("px");
 

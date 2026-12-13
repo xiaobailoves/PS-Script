@@ -461,7 +461,7 @@ class LabelPlusInput extends GenericUI {
             pnl.noLayerGroupCheckBox.value = opts.noLayerGroup;
             Emit(pnl.noLayerGroupCheckBox.onClick);
         }
-        if (opts.ppi !== undefined && opts.ppi !== 0) {
+        if (typeof opts.ppi === "number" && isFinite(opts.ppi) && opts.ppi !== 0) {
             pnl.setPPICheckBox.value = true;
             pnl.ppiTextBox.text = opts.ppi.toString();
             Emit(pnl.setPPICheckBox.onClick);
@@ -484,7 +484,16 @@ class LabelPlusInput extends GenericUI {
             opts.ignoreNoLabelImg = pnl.ignoreNoLabelImgCheckBox.value;
             opts.notClose = pnl.notCloseCheckBox.value;
             opts.noLayerGroup = pnl.noLayerGroupCheckBox.value;
-            opts.ppi = (pnl.setPPICheckBox.value) ? Number(pnl.ppiTextBox.text) : 0;
+            if (pnl.setPPICheckBox.value) {
+                let ppi = Number(pnl.ppiTextBox.text);
+                if (!isFinite(ppi) || ppi <= 0) {
+                    alert(I18n.ERROR_INVALID_PPI);
+                    return null;
+                }
+                opts.ppi = ppi;
+            } else {
+                opts.ppi = 0;
+            }
             return opts;
         }
 
@@ -983,9 +992,11 @@ class LabelPlusInput extends GenericUI {
         }
 
         let opts = this.opts;
-        if (opts.textReplace !== undefined) {
-            pnl.textReplaceCheckBox.value = (opts.textReplace !== "");
-            pnl.textReplaceTextBox.text = (opts.textReplace !== "") ? opts.textReplace : "！？->!?|...->…";
+        if (opts.textReplace !== undefined || opts.textReplaceEnabled !== undefined) {
+            // 兼容旧配置：无 textReplaceEnabled 字段时按表达式是否为空推断
+            let replaceEnabled = (opts.textReplaceEnabled !== undefined) ? opts.textReplaceEnabled : (opts.textReplace !== "");
+            pnl.textReplaceCheckBox.value = replaceEnabled;
+            pnl.textReplaceTextBox.text = (opts.textReplace) ? opts.textReplace : "！？->!?|...->…";
             Emit(pnl.textReplaceCheckBox.onClick);
         }
         if (opts.widthDigits !== undefined || opts.widthLetters !== undefined || opts.widthSymbols !== undefined || opts.widthConvert !== undefined) {
@@ -1036,6 +1047,7 @@ class LabelPlusInput extends GenericUI {
         }
 
         let getOption = (opts: CustomOptions): CustomOptions | null => {
+            opts.textReplaceEnabled = pnl.textReplaceCheckBox.value;
             opts.textReplace = (pnl.textReplaceCheckBox.value) ? pnl.textReplaceTextBox.text : "";
             // 内置文本转换（全角/半角、简繁）：勾选且下拉选了方向才生效（items 顺序=枚举顺序，索引即枚举值）
             let wcOn = pnl.widthConvertCheckBox.value;

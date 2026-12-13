@@ -103,7 +103,8 @@ function importLabel(img: ImageDocInfo, label: LabelInfo): boolean
     }
 
     // 替换文本（split/join 语义，避免替换目标包含原文时死循环）——自定义规则最后执行，可修正上面的转换结果
-    if (opts.textReplace) {
+    // 注：textReplace 是表达式与规则文件合并后的结果，勾选「文本替换」但只用规则文件时表达式为空也要生效
+    if (textReplace.length > 0) {
         for (let k = 0; k < textReplace.length; k++) {
             label.contents = label.contents.split(textReplace[k].from).join(textReplace[k].to);
         }
@@ -179,6 +180,7 @@ function importImage(img: ImageDocInfo): ImportResult
     }
 
     // 找出需要涂白的标签,记录他们的坐标,执行涂白
+    let hasDialogOverlay = false;
     if (opts.dialogOverlayLabelGroups) {
         let points = new Array();
         let groups = opts.dialogOverlayLabelGroups.split(",");
@@ -188,6 +190,7 @@ function importImage(img: ImageDocInfo): ImportResult
                 points.push({ x: l.x, y: l.y });
             }
         }
+        hasDialogOverlay = points.length > 0;
 
         let contract = UnitValue(2, 'pt');
         let tolerance = opts.dialogOverlayTolerance;
@@ -196,7 +199,9 @@ function importImage(img: ImageDocInfo): ImportResult
             log("User cancelled during dialog overlay");
             return { ok: true, aborted: true }; // 中止：交由调用方丢弃当前图片
         }
-        delArrayElement<ArtLayer>(img.ws.pendingDelLayerList, img.ws.dialogOverlayLayer); // do not delete dialog-overlay-layer
+        if (hasDialogOverlay) {
+            delArrayElement<ArtLayer>(img.ws.pendingDelLayerList, img.ws.dialogOverlayLayer); // do not delete dialog-overlay-layer
+        }
     }
 
     // pre-compute text color once per image
@@ -231,7 +236,7 @@ function importImage(img: ImageDocInfo): ImportResult
             log('move "overlay-manual" before "bg"');
             img.ws.overlayManualLayer.move(img.ws.bgLayer, ElementPlacement.PLACEBEFORE);
         }
-        if (opts.dialogOverlayLabelGroups !== "") {
+        if (hasDialogOverlay) {
             log('move "dialog-overlay" before "bg"');
             img.ws.dialogOverlayLayer.move(
                 (img.ws.overlayManualLayer !== null) ? img.ws.overlayManualLayer : img.ws.bgLayer,
@@ -257,8 +262,13 @@ function importImage(img: ImageDocInfo): ImportResult
     // remove empty group LayerSets
     for (let k in img.ws.groups) { // LayerSet
         if (img.ws.groups[k].layerSet !== undefined) {
-            if (img.ws.groups[k].layerSet?.artLayers.length === 0) {
-                img.ws.groups[k].layerSet?.remove();
+            try {
+                if (img.ws.groups[k].layerSet?.artLayers.length === 0) {
+                    img.ws.groups[k].layerSet?.remove();
+                }
+            } catch (e) {
+                // _end 动作可能删除/合并了同名文件夹，缓存的引用已失效：跳过该分组即可
+                log("skip cleanup of group \"" + k + "\": " + e);
             }
         }
     }
@@ -286,10 +296,22 @@ function findOverlayManualFile(overlayManualSource: string, originalFilename: st
     return null;
 }
 
+// openImageWorkspace 打开的文档登记：成功返回时清空；
+// 中途抛错时由调用方 closeWorkspaceOpenedDocs() 兜底关闭，避免失败图片残留文档
+let workspaceOpenedDocs: Document[] = [];
+function closeWorkspaceOpenedDocs(): void {
+    while (workspaceOpenedDocs.length > 0) {
+        let d = workspaceOpenedDocs.pop() as Document;
+        try { d.close(SaveOptions.DONOTSAVECHANGES); } catch (e) { }
+    }
+}
+
 function openImageWorkspace(img_filename: string, template_path: string, templateDoc: Document | null = null,
                             extraGroups: string[] = []): ImageWorkspace | null
 {
     assert(opts !== null);
+
+    closeWorkspaceOpenedDocs(); // 清理上一次失败调用可能残留的文档
 
     // open background image
     let bgDoc: Document;
@@ -304,6 +326,7 @@ function openImageWorkspace(img_filename: string, template_path: string, templat
     try {
         let bgFile = new File(opts.source + dirSeparator + img_filename);
         bgDoc = app.open(bgFile);
+        workspaceOpenedDocs.push(bgDoc);
     } catch {
         return null; //note: do not exit if image not exist
     }
@@ -327,6 +350,7 @@ function openImageWorkspace(img_filename: string, template_path: string, templat
         wsDoc.resizeImage(undefined, undefined, bgDoc.resolution);
         wsDoc.resizeCanvas(bgDoc.width, bgDoc.height);
     }
+    workspaceOpenedDocs.push(wsDoc);
 
     // wsDoc is clean, check template elements, if a element not exist
     let bgLayer: ArtLayer;
@@ -346,6 +370,7 @@ function openImageWorkspace(img_filename: string, template_path: string, templat
         catch {
             bgLayer = wsDoc.artLayers.add();
             bgLayer.name = TEMPLATE_LAYER.IMAGE;
+            pendingDelLayerList.push(bgLayer); // 与模板自带 bg 行为一致：多图层复制分支下会被清理
         }
         // text layer template
         try { textTemplateLayer = wsDoc.artLayers.getByName(TEMPLATE_LAYER.TEXT); }
@@ -381,39 +406,63 @@ function openImageWorkspace(img_filename: string, template_path: string, templat
             item = bgDoc.layers[i].duplicate(item, ElementPlacement.PLACEAFTER);
         }
     }
+    // 确保工作文档为活动文档：多图层走跨文档复制分支后 bgDoc 仍在前台，
+    // 而 resizeImage 要求目标文档必须是当前最前文档（否则报错 8100）
+    app.activeDocument = wsDoc;
     // override PPI
     if (opts.ppi !== 0) {
-        wsDoc.resizeImage(undefined, undefined, opts.ppi, ResampleMethod.NONE);
-        log("override PPI to " + opts.ppi);
+        if (!isFinite(opts.ppi) || opts.ppi <= 0) {
+            log_err("invalid PPI value: " + opts.ppi + ", skipped");
+        } else {
+            wsDoc.resizeImage(undefined, undefined, opts.ppi, ResampleMethod.NONE);
+            log("override PPI to " + opts.ppi);
+        }
     }
 
     bgDoc.close(SaveOptions.DONOTSAVECHANGES);
-    app.activeDocument = wsDoc; // 确保工作文档为活动文档（模板文档缓存时可能处于活动状态）
 
     // 涂白文件夹（overlay-manual）：载入预处理的涂白图片；未匹配到文件时跳过
     if (opts.overlayManualSource !== "") {
         let overlayFile = findOverlayManualFile(opts.overlayManualSource, img_filename);
         if (overlayFile !== null) {
+            let overlayDoc: Document | null = null;
+            let copied = false;
             try {
-                let overlayDoc = app.open(overlayFile);
+                overlayDoc = app.open(overlayFile);
                 app.activeDocument = overlayDoc;
                 overlayDoc.selection.selectAll();
                 overlayDoc.selection.copy();
-                overlayDoc.close(SaveOptions.DONOTSAVECHANGES);
-
-                try {
-                    overlayManualLayer = wsDoc.artLayers.getByName(TEMPLATE_LAYER.OVERLAY_MANUAL);
-                } catch {
-                    overlayManualLayer = wsDoc.artLayers.add();
-                    overlayManualLayer.name = TEMPLATE_LAYER.OVERLAY_MANUAL;
-                }
-                app.activeDocument = wsDoc;
-                wsDoc.activeLayer = overlayManualLayer;
-                wsDoc.paste();
-                log("overlay-manual loaded: " + overlayFile.fsName);
+                copied = true;
             } catch (e) {
                 log_err("overlay-manual failed: " + e);
-                overlayManualLayer = null;
+            } finally {
+                if (overlayDoc !== null) {
+                    try { overlayDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (e) { }
+                }
+                // 打开/复制失败时前台文档可能停在 overlayDoc，必须切回工作文档
+                app.activeDocument = wsDoc;
+            }
+            if (copied) {
+                let createdOverlayLayer = false;
+                try {
+                    try {
+                        overlayManualLayer = wsDoc.artLayers.getByName(TEMPLATE_LAYER.OVERLAY_MANUAL);
+                    } catch {
+                        overlayManualLayer = wsDoc.artLayers.add();
+                        overlayManualLayer.name = TEMPLATE_LAYER.OVERLAY_MANUAL;
+                        createdOverlayLayer = true;
+                        pendingDelLayerList.push(overlayManualLayer); // 粘贴失败时随临时图层清理
+                    }
+                    wsDoc.activeLayer = overlayManualLayer;
+                    wsDoc.paste();
+                    if (createdOverlayLayer) {
+                        delArrayElement<ArtLayer>(pendingDelLayerList, overlayManualLayer); // 成功则保留（与旧行为一致）
+                    }
+                    log("overlay-manual loaded: " + overlayFile.fsName);
+                } catch (e) {
+                    log_err("overlay-manual paste failed: " + e);
+                    overlayManualLayer = null;
+                }
             }
         } else {
             log("overlay-manual: no matched file, skipped (" + img_filename + ")");
@@ -479,6 +528,7 @@ function openImageWorkspace(img_filename: string, template_path: string, templat
         hPx: wsDoc.height.as("px"),
         layerPrototypes: {},
     };
+    workspaceOpenedDocs = []; // 打开成功，交由调用方管理文档生命周期
     return ws;
 }
 
@@ -525,6 +575,7 @@ export function importFiles(custom_opts: CustomOptions): boolean
 {
     opts = custom_opts;
     skippedEmptyLabels = 0;
+    textReplace = [];
     availableActions = null;
     unavailableActionWarned = {};
 
@@ -730,42 +781,59 @@ export function importFiles(custom_opts: CustomOptions): boolean
             let name_pair = LabelPlus.str_filename_pair(orgin_name, matched_name);
 
             log(name_pair + 'in processing...' );
-            if (opts.ignoreNoLabelImg && lpFile?.images[orgin_name].length == 0) { // ignore img with no label
-                log('no label, ignored...');
-                continue;
-            }
-            let ws = openImageWorkspace(matched_name, template_path, templateDoc, actionCompatGroups);
-            if (ws == null) {
-                log_err(name_pair + ": " + I18n.ERROR_FILE_OPEN_FAIL);
-                continue;
-            }
+            let img_info: ImageDocInfo | null = null;
+            try {
+                // LP 文本可能在面板载入后被外部修改，图片段可能已不存在
+                let labels: LpLabel[] | undefined = lpFile.images[orgin_name];
+                if (labels === undefined) {
+                    log_err(name_pair + ": image section not found in LP text, skipped");
+                    continue;
+                }
+                if (opts.ignoreNoLabelImg && labels.length == 0) { // ignore img with no label
+                    log('no label, ignored...');
+                    continue;
+                }
+                let ws = openImageWorkspace(matched_name, template_path, templateDoc, actionCompatGroups);
+                if (ws == null) {
+                    closeWorkspaceOpenedDocs(); // 打开失败的图片可能残留已打开的文档
+                    log_err(name_pair + ": " + I18n.ERROR_FILE_OPEN_FAIL);
+                    continue;
+                }
 
-            let img_info: ImageDocInfo = {
-                ws: ws,
-                name: matched_name,
-                name_pair: name_pair,
-                labels: lpFile.images[orgin_name],
-            };
-            let import_result = importImage(img_info);
-            if (import_result.aborted) {
-                aborted = true;
-                log(name_pair + ": aborted, discard current image");
-                // 不保存半成品：未勾选“导入后不关闭文档”时直接丢弃关闭
-                if (!opts.notClose)
-                    img_info.ws.doc.close(SaveOptions.DONOTSAVECHANGES);
-                log("User cancelled, stop processing remaining images");
-                break;
+                img_info = {
+                    ws: ws,
+                    name: matched_name,
+                    name_pair: name_pair,
+                    labels: labels,
+                };
+                let import_result = importImage(img_info);
+                if (import_result.aborted) {
+                    aborted = true;
+                    log(name_pair + ": aborted, discard current image");
+                    // 不保存半成品：未勾选“导入后不关闭文档”时直接丢弃关闭
+                    if (!opts.notClose)
+                        img_info.ws.doc.close(SaveOptions.DONOTSAVECHANGES);
+                    log("User cancelled, stop processing remaining images");
+                    break;
+                }
+                if (!import_result.ok) {
+                    log_err(name_pair + ": import label failed");
+                }
+                if (!closeImage(img_info, opts.outputType)) {
+                    log_err(name_pair + ": " + I18n.ERROR_FILE_SAVE_FAIL);
+                }
+                // 释放 Photoshop 缓存（撤销历史、剪贴板等），避免批量导入时内存持续增长
+                /// @ts-ignore
+                app.purge(PurgeTarget.ALLCACHES);
+                log(name_pair + ": done");
+            } catch (e) {
+                // 单张图片失败不中断整批：记录错误并清理该图文档后继续
+                log_err(name_pair + ": unexpected error: " + Stdlib.exceptionMessage(e));
+                closeWorkspaceOpenedDocs();
+                if (img_info !== null && !opts.notClose) {
+                    try { img_info.ws.doc.close(SaveOptions.DONOTSAVECHANGES); } catch (e2) { }
+                }
             }
-            if (!import_result.ok) {
-                log_err(name_pair + ": import label failed");
-            }
-            if (!closeImage(img_info, opts.outputType)) {
-                log_err(name_pair + ": " + I18n.ERROR_FILE_SAVE_FAIL);
-            }
-            // 释放 Photoshop 缓存（撤销历史、剪贴板等），避免批量导入时内存持续增长
-            /// @ts-ignore
-            app.purge(PurgeTarget.ALLCACHES);
-            log(name_pair + ": done");
         }
         if (skippedEmptyLabels > 0) {
             log(skippedEmptyLabels + " empty label(s) skipped");

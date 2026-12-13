@@ -37,6 +37,7 @@ export class CustomOptions {
     fontSize: number = 0; // set font size if neq 0
     textLeading: number = 0; // set auto leading value if neq 0, unit is percent
     textReplace: string = ""; // run text replacing function, if the expression is not empty
+    textReplaceEnabled: boolean = false; // 「文本替换」勾选状态（表达式可空、仅用规则文件时也需保留）
     textReplaceRuleFile: string = ""; // 替换规则文件路径（.txt/.yml，与 textReplace 合并；同一源以 textReplace 为准）
     outputLabelIndex: boolean = false; // if true, output label index as text layer
     textDirection: OptionTextDirection = OptionTextDirection.Keep; // text direction option
