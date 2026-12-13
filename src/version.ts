@@ -1,3 +1,3 @@
 namespace LabelPlus {
-    export const VERSION: string = "1.7.9";
+    export const VERSION: string = "1.7.10";
 }
